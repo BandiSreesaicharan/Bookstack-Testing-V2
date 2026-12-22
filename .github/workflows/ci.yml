@@ -457,6 +457,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Configure CI Docker permissions
+        run: |
+          echo "Runner UID: $(id -u)"
+          echo "Runner GID: $(id -g)"
+
+          cat > "$RUNNER_TEMP/bookstack-ci-compose.yml" <<EOF
+          services:
+            node:
+              user: "$(id -u):$(id -g)"
+              environment:
+                HOME: /tmp
+                npm_config_cache: /tmp/npm-cache
+          EOF
+
+          echo "COMPOSE_FILE=$PWD/docker-compose.yml:$RUNNER_TEMP/bookstack-ci-compose.yml" >> "$GITHUB_ENV"
+
       - name: Fresh installation
         run: bash setup.sh
 
