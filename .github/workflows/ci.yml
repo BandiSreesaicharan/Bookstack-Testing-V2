@@ -76,3 +76,142 @@ jobs:
       - name: Stop test containers
         if: always()
         run: docker compose down
+
+
+    php-checks:
+    name: PHP - ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - quality
+          - application-tests
+          - migrations
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Start BookStack
+        run: bash setup.sh
+
+      - name: Wait for application readiness
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 10 \
+              http://localhost:8080/status; then
+              echo "BookStack is ready"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "Application failed to initialize"
+          exit 1
+
+      - name: PHP coding standards
+        if: matrix.check == 'quality'
+        run: |
+          docker compose exec -T \
+            -e XDEBUG_MODE=off app \
+            composer lint -- --parallel=2
+
+      - name: PHP static analysis
+        if: matrix.check == 'quality'
+        run: |
+          docker compose exec -T \
+            -e XDEBUG_MODE=off app \
+            composer check-static
+
+      - name: Initialize testing database
+        if: matrix.check == 'application-tests'
+        run: |
+          docker compose exec -T app \
+            php artisan migrate \
+            --database=mysql_testing --force
+
+      - name: Seed testing database
+        if: matrix.check == 'application-tests'
+        run: |
+          docker compose exec -T \
+            -e APP_TIMEZONE=UTC app \
+            php artisan db:seed \
+            --class=DummyContentSeeder \
+            --database=mysql_testing --force
+
+      - name: Run PHPUnit tests
+        if: matrix.check == 'application-tests'
+        run: |
+          docker compose exec -T \
+            -e XDEBUG_MODE=off \
+            -e APP_ENV=testing \
+            -e DB_CONNECTION=mysql_testing \
+            -e APP_URL=http://bookstack.dev \
+            -e MAIL_DRIVER=array \
+            -e MAIL_PORT=587 \
+            app php vendor/bin/phpunit
+
+      - name: Test database migrations
+        if: matrix.check == 'migrations'
+        run: |
+          docker compose exec -T app \
+            php artisan migrate \
+            --database=mysql_testing --force
+
+      - name: Test database rollback
+        if: matrix.check == 'migrations'
+        run: |
+          docker compose exec -T app \
+            php artisan migrate:rollback \
+            --database=mysql_testing --force
+
+      - name: Test migration rerun
+        if: matrix.check == 'migrations'
+        run: |
+          docker compose exec -T app \
+            php artisan migrate \
+            --database=mysql_testing --force
+
+      - name: Display logs on failure
+        if: failure()
+        run: docker compose logs --tail=100
+
+      - name: Cleanup test environment
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+
+  frontend-tests:
+    name: Frontend Tests and Quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install Node.js dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: TypeScript type checking
+        run: npm run ts:lint
+
+      - name: Run Jest tests
+        run: npm run test:ci
+
+      - name: Build production assets
+        run: npm run production
