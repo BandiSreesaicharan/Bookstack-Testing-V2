@@ -211,7 +211,7 @@ jobs:
         run: npm run ts:lint
 
       - name: Run Jest tests
-        run: npm run test:ci
+        run: NODE_OPTIONS=--experimental-vm-modules npm run test:ci
 
       - name: Build production assets
         run: npm run production
@@ -858,7 +858,7 @@ jobs:
 
       - name: Generate frontend coverage
         run: |
-          npm run test:ci -- \
+          NODE_OPTIONS=--experimental-vm-modules npm run test:ci -- \
             --coverage \
             --coverageReporters=text \
             --coverageReporters=html \
