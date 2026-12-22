@@ -78,7 +78,7 @@ jobs:
         run: docker compose down
 
 
-    php-checks:
+  php-checks:
     name: PHP - ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
