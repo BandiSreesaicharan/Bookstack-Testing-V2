@@ -1,0 +1,78 @@
+name: BookStack CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/**'
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Verify Docker
+        run: |
+          docker --version
+          docker compose version
+
+      - name: Validate project files
+        run: |
+          test -f .env.example
+          test -f docker-compose.yml
+          test -f setup.sh
+
+      - name: Validate Docker Compose
+        run: docker compose config --quiet
+
+      - name: Build and start BookStack
+        run: bash setup.sh
+
+      - name: Test BookStack availability
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 10 \
+              http://localhost:8080/login \
+              -o /tmp/login.html && \
+              grep -q 'name="email"' /tmp/login.html; then
+
+              echo "BookStack is working"
+              exit 0
+
+            fi
+
+            echo "Waiting for BookStack..."
+            sleep 5
+          done
+
+          echo "BookStack startup failed"
+          exit 1
+
+      - name: Check database migrations
+        run: |
+          docker compose exec -T app php artisan migrate:status
+
+      - name: Check container status
+        run: docker compose ps
+
+      - name: Display error logs
+        if: failure()
+        run: docker compose logs --tail=100
+
+      - name: Stop test containers
+        if: always()
+        run: docker compose down
