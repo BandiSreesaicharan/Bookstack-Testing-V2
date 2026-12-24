@@ -1,3 +1,4 @@
+
 FROM php:8.5-apache
 
 # Install additional dependencies
@@ -10,6 +11,7 @@ RUN apt-get update && \
         libjpeg62-turbo-dev \
         libldap2-dev \
         libpng-dev \
+        libavif-dev \
         libzip-dev \
         wait-for-it && \
     rm -rf /var/lib/apt/lists/*
@@ -19,7 +21,7 @@ RUN git config --system --add safe.directory /app
 
 # Install PHP extensions
 RUN docker-php-ext-configure ldap --with-libdir="lib/$(gcc -dumpmachine)" && \
-    docker-php-ext-configure gd --with-freetype --with-jpeg && \
+    docker-php-ext-configure gd --with-freetype --with-jpeg --with-avif && \
     docker-php-ext-install -j$(nproc) pdo_mysql gd ldap zip && \
     pecl install xdebug && \
     docker-php-ext-enable xdebug
