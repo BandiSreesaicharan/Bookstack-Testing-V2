@@ -678,7 +678,6 @@ jobs:
     name: Extended PHP Tests - ${{ matrix.group }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    continue-on-error: ${{ matrix.group == 'lang' }}
 
     permissions:
       contents: read
@@ -745,6 +744,7 @@ jobs:
         run: mkdir -p reports
 
       - name: Execute extended PHPUnit tests
+        continue-on-error: ${{ matrix.group == 'lang' }}
         env:
           TEST_GROUP: ${{ matrix.group }}
         run: |
