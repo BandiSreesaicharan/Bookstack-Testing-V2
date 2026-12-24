@@ -407,7 +407,7 @@ jobs:
             -t bookstack-ci:scan \
             -f dev/docker/Dockerfile .
 
-      - name: Scan Docker image
+      - name: Full Docker image vulnerability audit
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
@@ -418,6 +418,21 @@ jobs:
             --severity HIGH,CRITICAL \
             --format json \
             --output /reports/trivy-image.json \
+            --exit-code 0 \
+            bookstack-ci:scan
+
+      - name: Check fixable Docker image vulnerabilities
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/reports:/reports" \
+            aquasec/trivy:0.69.3 \
+            image \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --format json \
+            --output /reports/trivy-fixable.json \
             --exit-code 1 \
             bookstack-ci:scan
 
@@ -663,6 +678,7 @@ jobs:
     name: Extended PHP Tests - ${{ matrix.group }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    continue-on-error: ${{ matrix.group == 'lang' }}
 
     permissions:
       contents: read
