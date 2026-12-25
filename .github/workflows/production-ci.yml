@@ -25,7 +25,7 @@ jobs:
 
     env:
       PRODUCTION_IMAGE: bookstack-prod:local
-      TRIVY_IMAGE: aquasec/trivy:0.69.3
+      TRIVY_IMAGE: aquasec/trivy:0.77.0
 
     steps:
 

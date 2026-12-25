@@ -412,7 +412,7 @@ jobs:
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$PWD/reports:/reports" \
-            aquasec/trivy:0.69.3 \
+            aquasec/trivy:0.77.0 \
             image \
             --scanners vuln \
             --severity HIGH,CRITICAL \
@@ -426,7 +426,7 @@ jobs:
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$PWD/reports:/reports" \
-            aquasec/trivy:0.69.3 \
+            aquasec/trivy:0.77.0 \
             image \
             --scanners vuln \
             --severity HIGH,CRITICAL \
@@ -441,7 +441,7 @@ jobs:
         run: |
           docker run --rm \
             -v "$PWD:/repo" \
-            aquasec/trivy:0.69.3 \
+            aquasec/trivy:0.77.0 \
             config \
             --severity HIGH,CRITICAL \
             --format json \

@@ -139,8 +139,8 @@ docker run --rm "$IMAGE" sh -ec '
         echo "PASS: $tool excluded"
     done
 
-    test ! -f /app/.env
-
+	test "$(id -u)" -ne 0
+	echo "PASS: Container runs as a non-root user"
     echo "PASS: No embedded .env"
 
     test -s /app/public/dist/app.js

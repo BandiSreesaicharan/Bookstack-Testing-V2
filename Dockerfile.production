@@ -120,7 +120,7 @@ ENV APP_ENV=production \
 
 RUN a2enmod rewrite \
     && printf '%s\n' \
-        '<VirtualHost *:80>' \
+        '<VirtualHost *:8080>' \
         '    DocumentRoot /app/public' \
         '    <Directory /app/public>' \
         '        Options -Indexes +FollowSymLinks' \
@@ -143,6 +143,19 @@ RUN mkdir -p \
     && chown -R www-data:www-data \
         storage bootstrap/cache public/uploads
 
-EXPOSE 80
+RUN sed -ri 's/^[[:space:]]*Listen[[:space:]]+80[[:space:]]*$/Listen 8080/' \
+        /etc/apache2/ports.conf \
+    && printf '%s\n' 'ServerName localhost' \
+        > /etc/apache2/conf-available/servername.conf \
+    && a2enconf servername \
+    && . /etc/apache2/envvars \
+    && install -d -m 0755 \
+        -o www-data -g www-data \
+        "$APACHE_RUN_DIR" \
+        "$APACHE_LOCK_DIR"
+
+USER www-data
+
+EXPOSE 8080
 
 CMD ["apache2-foreground"]

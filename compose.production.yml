@@ -60,7 +60,7 @@ services:
       MAIL_DRIVER: log
 
     ports:
-      - "127.0.0.1:${APP_PORT:-8081}:80"
+      - "127.0.0.1:${APP_PORT:-8081}:8080"
 
     volumes:
       - public-uploads:/app/public/uploads
@@ -71,7 +71,7 @@ services:
         - CMD
         - curl
         - -fsS
-        - http://localhost/status
+        - http://localhost:8080/status
       interval: 30s
       timeout: 10s
       retries: 5
