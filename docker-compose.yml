@@ -40,7 +40,7 @@ services:
     extra_hosts:
     - "host.docker.internal:host-gateway"
   node:
-    image: node:22-alpine
+    image: node:26-alpine
     working_dir: /app
     user: node
     volumes:

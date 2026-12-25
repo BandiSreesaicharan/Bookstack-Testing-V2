@@ -57,5 +57,10 @@
     "markdown-it-task-lists": "^2.1.1",
     "snabbdom": "^3.6.3",
     "sortablejs": "^1.15.7"
+  },
+  "overrides": {
+    "jest-environment-jsdom": {
+      "parse5": "8.1.1"
+    }
   }
 }

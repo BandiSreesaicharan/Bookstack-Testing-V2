@@ -44,7 +44,7 @@ jobs:
 
       - name: Test BookStack availability
         run: |
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if curl -fsS --max-time 10 \
               http://localhost:8080/login \
               -o /tmp/login.html && \
@@ -101,7 +101,7 @@ jobs:
 
       - name: Wait for application readiness
         run: |
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if curl -fsS --max-time 10 \
               http://localhost:8080/status; then
               echo "BookStack is ready"
@@ -198,7 +198,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
 
       - name: Install Node.js dependencies
@@ -211,7 +211,850 @@ jobs:
         run: npm run ts:lint
 
       - name: Run Jest tests
-        run: npm run test:ci
+        run: NODE_OPTIONS=--experimental-vm-modules npm run test:ci
 
       - name: Build production assets
         run: npm run production
+
+
+  configuration-validation:
+    name: Configuration Validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify required files
+        run: |
+          test -f setup.sh
+          test -f .env.example
+          test -f docker-compose.yml
+          test -f dev/docker/Dockerfile
+          test -f composer.json
+          test -f composer.lock
+          test -f package.json
+          test -f package-lock.json
+          test -f phpunit.xml
+          test -f .github/workflows/ci.yml
+          test -f .github/workflows/cd.yml
+
+      - name: Validate GitHub Actions
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" \
+            -w /repo \
+            rhysd/actionlint:1.7.7
+
+      - name: Validate Bash syntax
+        run: bash -n setup.sh
+
+      - name: Run ShellCheck
+        run: |
+          docker run --rm \
+            -v "$PWD:/mnt" \
+            koalaman/shellcheck:v0.10.0 \
+            /mnt/setup.sh
+
+      - name: Validate Docker Compose
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+
+      - name: Validate Dockerfile
+        run: |
+          docker run --rm -i \
+            hadolint/hadolint:v2.12.0 \
+            hadolint --failure-threshold error - \
+            < dev/docker/Dockerfile
+
+      - name: Validate Composer configuration
+        run: composer validate --no-check-publish
+
+      - name: Verify environment file is ignored
+        run: git check-ignore .env
+
+      - name: Verify environment file is not tracked
+        run: |
+          if git ls-files --error-unmatch .env 2>/dev/null; then
+            echo "ERROR: .env is tracked by Git"
+            exit 1
+          fi
+
+  dependency-security:
+    name: Dependency Security - ${{ matrix.ecosystem }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        ecosystem:
+          - php
+          - javascript
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        if: matrix.ecosystem == 'php'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          tools: composer
+          coverage: none
+
+      - name: PHP dependency vulnerability audit
+        if: matrix.ecosystem == 'php'
+        run: |
+          mkdir -p reports
+          composer audit --locked --format=json \
+            > reports/composer-audit.json
+
+      - name: Setup Node.js
+        if: matrix.ecosystem == 'javascript'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+
+      - name: JavaScript dependency vulnerability audit
+        if: matrix.ecosystem == 'javascript'
+        run: |
+          mkdir -p reports
+          npm audit --audit-level=high --json \
+            > reports/npm-audit.json
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-security-${{ matrix.ecosystem }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  secret-detection:
+    name: Secret Detection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout complete repository history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create reports directory
+        run: mkdir -p reports
+
+      - name: Scan repository history
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" \
+            -w /repo \
+            ghcr.io/gitleaks/gitleaks:v8.24.2 \
+            git \
+            --redact \
+            --report-format json \
+            --report-path /repo/reports/gitleaks.json
+
+      - name: Upload secret scanning report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: secret-detection-report
+          path: reports/gitleaks.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  container-security:
+    name: Container Security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Create reports directory
+        run: mkdir -p reports
+
+      - name: Build BookStack development image
+        run: |
+          docker build \
+            -t bookstack-ci:scan \
+            -f dev/docker/Dockerfile .
+
+      - name: Full Docker image vulnerability audit
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/reports:/reports" \
+            aquasec/trivy:0.77.0 \
+            image \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --format json \
+            --output /reports/trivy-image.json \
+            --exit-code 0 \
+            bookstack-ci:scan
+
+      - name: Check fixable Docker image vulnerabilities
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/reports:/reports" \
+            aquasec/trivy:0.77.0 \
+            image \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --format json \
+            --output /reports/trivy-fixable.json \
+            --exit-code 1 \
+            bookstack-ci:scan
+
+      - name: Scan infrastructure configuration
+        if: always()
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" \
+            aquasec/trivy:0.77.0 \
+            config \
+            --severity HIGH,CRITICAL \
+            --format json \
+            --output /repo/reports/trivy-config.json \
+            --exit-code 1 \
+            /repo
+
+      - name: Upload container security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-security-reports
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  infrastructure-tests:
+    name: Infrastructure Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Configure CI Docker permissions
+        run: |
+          echo "Runner UID: $(id -u)"
+          echo "Runner GID: $(id -g)"
+
+          cat > "$RUNNER_TEMP/bookstack-ci-compose.yml" <<EOF
+          services:
+            node:
+              user: "$(id -u):$(id -g)"
+              environment:
+                HOME: /tmp
+                npm_config_cache: /tmp/npm-cache
+          EOF
+
+          echo "COMPOSE_FILE=$PWD/docker-compose.yml:$RUNNER_TEMP/bookstack-ci-compose.yml" >> "$GITHUB_ENV"
+
+      - name: Fresh installation
+        run: bash setup.sh
+
+      - name: Wait for BookStack readiness
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 10 \
+              http://localhost:8080/status > /dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "BookStack failed to initialize"
+          exit 1
+
+      - name: Validate application health
+        run: |
+          curl -fsS http://localhost:8080/status \
+            | jq -e '
+              .database == true and
+              .cache == true and
+              .session == true
+            '
+
+      - name: Verify running containers
+        run: |
+          docker compose ps -a
+
+          for service in app db node mailhog; do
+            echo "Checking service: $service"
+
+            id=$(docker compose ps -a -q "$service")
+
+            if [ -z "$id" ]; then
+              echo "ERROR: Container not found: $service"
+              exit 1
+            fi
+
+            docker inspect --format \
+              'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}}' \
+              "$id"
+
+            if [ "$(docker inspect -f '{{.State.Running}}' "$id")" != "true" ]; then
+              echo "ERROR: $service is not running"
+              docker compose logs --tail=100 "$service"
+              exit 1
+            fi
+
+            echo "PASS: $service is running"
+          done
+
+      - name: Verify Docker networking
+        run: |
+          docker compose exec -T app \
+            php -r '
+              $socket = fsockopen("db", 3306);
+              if (!$socket) exit(1);
+              fclose($socket);
+            '
+
+      - name: Verify MailHog availability
+        run: |
+          curl -fsS http://localhost:8025/api/v2/messages \
+            > /dev/null
+
+      - name: Verify APP_KEY generation
+        run: |
+          python3 - <<'PY'
+          import base64
+          from pathlib import Path
+
+          lines = Path(".env").read_text().splitlines()
+          key = next(
+              x.split("=", 1)[1]
+              for x in lines
+              if x.startswith("APP_KEY=")
+          )
+
+          assert key.startswith("base64:")
+          assert len(base64.b64decode(
+              key[7:], validate=True
+          )) == 32
+
+          print("APP_KEY is valid")
+          PY
+
+      - name: Save APP_KEY fingerprint
+        run: |
+          grep '^APP_KEY=' .env \
+            | sha256sum > /tmp/app-key-before
+
+      - name: Verify repeated initialization
+        run: |
+          bash setup.sh
+          grep '^APP_KEY=' .env \
+            | sha256sum > /tmp/app-key-after
+          diff /tmp/app-key-before /tmp/app-key-after
+
+      - name: Create database persistence test record
+        run: |
+          docker compose exec -T db sh -c '
+            MYSQL_PWD="$MYSQL_PASSWORD" mysql \
+              -u "$MYSQL_USER" "$MYSQL_DATABASE"
+          ' <<'SQL'
+          CREATE TABLE IF NOT EXISTS ci_persistence (
+            id INT PRIMARY KEY,
+            value VARCHAR(100)
+          );
+          INSERT INTO ci_persistence VALUES
+            (1, 'bookstack-ci-persistence')
+          ON DUPLICATE KEY UPDATE
+            value = 'bookstack-ci-persistence';
+          SQL
+
+      - name: Create file persistence test records
+        run: |
+          docker compose exec -T app sh -c '
+            mkdir -p public/uploads storage/uploads
+            echo "image-persistence" \
+              > public/uploads/ci-test.txt
+            echo "attachment-persistence" \
+              > storage/uploads/ci-test.txt
+          '
+
+      - name: Recreate application and database containers
+        run: |
+          docker compose down
+          docker compose up -d
+
+      - name: Wait for application recovery
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 10 \
+              http://localhost:8080/status > /dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+
+      - name: Verify database persistence
+        run: |
+          result=$(docker compose exec -T db sh -c '
+            MYSQL_PWD="$MYSQL_PASSWORD" mysql \
+              -u "$MYSQL_USER" "$MYSQL_DATABASE" \
+              -N -e "SELECT value FROM ci_persistence WHERE id=1"
+          ')
+          test "$result" = "bookstack-ci-persistence"
+
+      - name: Verify file persistence
+        run: |
+          docker compose exec -T app \
+            grep -qx image-persistence \
+            public/uploads/ci-test.txt
+
+          docker compose exec -T app \
+            grep -qx attachment-persistence \
+            storage/uploads/ci-test.txt
+
+      - name: Verify APP_KEY preservation
+        run: |
+          grep '^APP_KEY=' .env \
+            | sha256sum > /tmp/app-key-after
+          diff /tmp/app-key-before /tmp/app-key-after
+
+      - name: Verify health after recreation
+        run: |
+          curl -fsS http://localhost:8080/status \
+            | jq -e '
+              .database == true and
+              .cache == true and
+              .session == true
+            '
+
+      - name: Display container status
+        if: always()
+        run: docker compose ps -a
+
+      - name: Display Node container logs
+        if: failure()
+        run: docker compose logs --tail=150 node
+
+      - name: Cleanup test environment
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  extended-php-tests:
+    name: Extended PHP Tests - ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - slow
+          - lang
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Start BookStack
+        run: bash setup.sh
+
+      - name: Wait for application readiness
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 10 \
+              http://localhost:8080/status > /dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+
+      - name: Initialize testing database
+        run: |
+          docker compose exec -T app \
+            php artisan migrate \
+            --database=mysql_testing --force
+
+      - name: Seed testing database
+        run: |
+          docker compose exec -T \
+            -e APP_TIMEZONE=UTC app \
+            php artisan db:seed \
+            --class=DummyContentSeeder \
+            --database=mysql_testing --force
+
+      - name: Generate extended PHPUnit configuration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          config = Path("phpunit.xml").read_text()
+          config = re.sub(
+              r"<groups>.*?</groups>",
+              "",
+              config,
+              flags=re.S
+          )
+
+          Path("phpunit.extended.xml").write_text(config)
+          PY
+
+      - name: Create reports directory
+        run: mkdir -p reports
+
+      - name: Execute extended PHPUnit tests
+        continue-on-error: ${{ matrix.group == 'lang' }}
+        env:
+          TEST_GROUP: ${{ matrix.group }}
+        run: |
+          docker compose exec -T \
+            -e XDEBUG_MODE=off \
+            -e APP_ENV=testing \
+            -e DB_CONNECTION=mysql_testing \
+            -e APP_URL=http://bookstack.dev \
+            -e MAIL_DRIVER=array \
+            -e MAIL_PORT=587 \
+            app php vendor/bin/phpunit \
+            --configuration phpunit.extended.xml \
+            --group "$TEST_GROUP" \
+            --fail-on-empty-test-suite \
+            --log-junit "reports/phpunit-$TEST_GROUP.xml"
+
+      - name: Upload extended test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: php-tests-${{ matrix.group }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Cleanup test environment
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  php-coverage:
+    name: PHP Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Start BookStack
+        run: bash setup.sh
+
+      - name: Wait for application readiness
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 10 \
+              http://localhost:8080/status > /dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+
+      - name: Initialize testing database
+        run: |
+          docker compose exec -T app \
+            php artisan migrate \
+            --database=mysql_testing --force
+
+      - name: Seed testing database
+        run: |
+          docker compose exec -T \
+            -e APP_TIMEZONE=UTC app \
+            php artisan db:seed \
+            --class=DummyContentSeeder \
+            --database=mysql_testing --force
+
+      - name: Create reports directory
+        run: mkdir -p reports/php-coverage
+
+      - name: Generate PHP coverage reports
+        run: |
+          docker compose exec -T \
+            -e XDEBUG_MODE=coverage \
+            -e APP_ENV=testing \
+            -e DB_CONNECTION=mysql_testing \
+            -e APP_URL=http://bookstack.dev \
+            -e MAIL_DRIVER=array \
+            -e MAIL_PORT=587 \
+            app php \
+            -d memory_limit=1G \
+            vendor/bin/phpunit \
+            --coverage-text \
+            --coverage-html reports/php-coverage \
+            --coverage-clover reports/php-coverage.xml \
+            --log-junit reports/phpunit.xml
+
+      - name: Upload PHP coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: php-coverage-reports
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Cleanup test environment
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  frontend-coverage:
+    name: Frontend Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate frontend coverage
+        run: |
+          NODE_OPTIONS=--experimental-vm-modules npm run test:ci -- \
+            --coverage \
+            --coverageReporters=text \
+            --coverageReporters=html \
+            --coverageReporters=lcov \
+            --coverageReporters=json-summary
+
+      - name: Upload frontend coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage-reports
+          path: coverage/
+          if-no-files-found: warn
+          retention-days: 14
+
+  production-validation:
+    permissions:
+      contents: read
+    name: Production Image Validation
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    env:
+      PRODUCTION_IMAGE: bookstack-prod:local
+      TRIVY_IMAGE: aquasec/trivy:0.77.0
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+
+      - name: Verify Docker environment
+        run: |
+          docker version
+          docker compose version
+          docker buildx version
+
+
+      - name: Prepare reports directory
+        run: |
+          mkdir -p reports
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+
+
+      - name: Validate production files
+        run: |
+          test -f Dockerfile.production
+          test -f Dockerfile.production.dockerignore
+          test -f compose.production.yml
+          test -f .env.production.example
+          test -f scripts/production-smoke-test.sh
+
+          bash -n scripts/production-smoke-test.sh
+          shellcheck scripts/production-smoke-test.sh
+
+          git check-ignore -q .env.production
+
+          if git ls-files --error-unmatch \
+            .env.production > /dev/null 2>&1; then
+            echo "Production credentials are tracked!"
+            exit 1
+          fi
+
+
+      - name: Build production image
+        shell: bash
+        run: |
+          docker build \
+            --progress=plain \
+            -f Dockerfile.production \
+            -t "$PRODUCTION_IMAGE" \
+            . 2>&1 | tee reports/production-build.log
+
+
+      - name: Record production image information
+        run: |
+          docker images "$PRODUCTION_IMAGE"
+
+          docker history "$PRODUCTION_IMAGE" \
+            > reports/production-image-history.txt
+
+
+      - name: Execute production smoke tests
+        shell: bash
+        env:
+          SMOKE_IMAGE: bookstack-prod:local
+          SMOKE_PORT: 18081
+        run: |
+          bash scripts/production-smoke-test.sh \
+            2>&1 | tee reports/production-smoke-tests.log
+
+
+      - name: Export tested production image
+        run: |
+          docker save \
+            -o "$RUNNER_TEMP/bookstack-production.tar" \
+            "$PRODUCTION_IMAGE"
+
+
+      - name: Full production image vulnerability audit
+        run: |
+          docker run --rm \
+            -v "$RUNNER_TEMP/bookstack-production.tar:/scan/image.tar:ro" \
+            -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+            -v "$PWD/reports:/reports" \
+            "$TRIVY_IMAGE" \
+            image \
+            --input /scan/image.tar \
+            --scanners vuln \
+            --format json \
+            --output /reports/production-vulnerabilities.json \
+            --exit-code 0
+
+
+      - name: Enforce production vulnerability security gate
+        run: |
+          docker run --rm \
+            -v "$RUNNER_TEMP/bookstack-production.tar:/scan/image.tar:ro" \
+            -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+            -v "$PWD/reports:/reports" \
+            "$TRIVY_IMAGE" \
+            image \
+            --input /scan/image.tar \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --format json \
+            --output /reports/production-security-gate.json \
+            --exit-code 1
+
+      - name: Prepare validated production image for delivery
+        if: success() && github.event_name == 'push'
+        run: |
+          DELIVERY_DIR="$RUNNER_TEMP/bookstack-delivery"
+
+          mkdir -p "$DELIVERY_DIR"
+
+          gzip -c "$RUNNER_TEMP/bookstack-production.tar" \
+            > "$DELIVERY_DIR/bookstack-production.tar.gz"
+
+          printf '%s\n' "$GITHUB_SHA" \
+            > "$DELIVERY_DIR/source-commit.txt"
+
+          docker image inspect "$PRODUCTION_IMAGE" \
+            --format '{{.Id}}' \
+            > "$DELIVERY_DIR/image-id.txt"
+
+          docker image inspect "$PRODUCTION_IMAGE" \
+            --format '{{.Os}}/{{.Architecture}}' \
+            > "$DELIVERY_DIR/platform.txt"
+
+          cd "$DELIVERY_DIR"
+
+          sha256sum bookstack-production.tar.gz > SHA256SUMS
+
+      - name: Upload validated production image
+        if: success() && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bookstack-production-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/bookstack-delivery/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload production validation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-validation-reports
+          path: reports/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Cleanup exported image
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/bookstack-production.tar"

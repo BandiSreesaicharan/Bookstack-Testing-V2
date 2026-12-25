@@ -1,0 +1,92 @@
+name: bookstack-production
+
+services:
+
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE:?Required}
+      MYSQL_USER: ${DB_USERNAME:?Required}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Required}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Required}
+
+    volumes:
+      - db-data:/var/lib/mysql
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >
+          MYSQL_PWD="$$MYSQL_PASSWORD"
+          mysql --protocol=TCP
+          -h 127.0.0.1
+          -u "$$MYSQL_USER"
+          "$$MYSQL_DATABASE"
+          -e "SELECT 1"
+          > /dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+
+    networks:
+      - bookstack-network
+
+
+  app:
+    image: ${BOOKSTACK_IMAGE:-bookstack-prod:local}
+    restart: unless-stopped
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_URL: ${APP_URL:?Required}
+      APP_KEY: ${APP_KEY:?Required}
+
+      DB_CONNECTION: mysql
+      DB_HOST: db
+      DB_PORT: 3306
+      DB_DATABASE: ${DB_DATABASE:?Required}
+      DB_USERNAME: ${DB_USERNAME:?Required}
+      DB_PASSWORD: ${DB_PASSWORD:?Required}
+
+      STORAGE_TYPE: local_secure
+      MAIL_DRIVER: log
+
+    ports:
+      - "127.0.0.1:${APP_PORT:-8081}:8080"
+
+    volumes:
+      - public-uploads:/app/public/uploads
+      - private-uploads:/app/storage/uploads
+
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -fsS
+        - http://localhost:8080/status
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    networks:
+      - bookstack-network
+
+
+networks:
+  bookstack-network:
+    driver: bridge
+
+
+volumes:
+  db-data:
+  public-uploads:
+  private-uploads:
