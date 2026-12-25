@@ -425,3 +425,116 @@ jobs:
             echo "- Caddy service: Active"
             echo "- Resource warnings: See logs"
           } >> "$GITHUB_STEP_SUMMARY"
+
+
+  deploy:
+    name: Deploy BookStack to AWS
+
+    needs:
+      - verification
+      - publish
+      - aws-connectivity
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+      actions: read
+
+    env:
+      SHA: ${{ needs.verification.outputs.sha }}
+
+    steps:
+      - name: Checkout validated deployment configuration
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+
+      - name: Download release metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: bookstack-release-${{ env.SHA }}
+          path: release/
+
+      - name: Validate release metadata
+        run: |
+          EXPECTED_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          jq -e \
+            --arg sha "$SHA" \
+            --arg repo "$EXPECTED_REPO" \
+            '.commit == $sha and
+             .image == $repo and
+             .platform == "linux/amd64" and
+             (.digest | test("^sha256:[a-f0-9]{64}$")) and
+             (.image_id | test("^sha256:[a-f0-9]{64}$")) and
+             .deployment_image == (.image + "@" + .digest)' \
+            release/release-metadata.json > /dev/null
+
+      - name: Verify deployment script
+        run: |
+          bash -n scripts/deploy.sh
+          shellcheck scripts/deploy.sh
+
+      - name: Execute AWS deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWS_HOST: ${{ secrets.AWS_HOST }}
+          AWS_USERNAME: ${{ secrets.AWS_USERNAME }}
+          AWS_SSH_KEY: ${{ secrets.AWS_SSH_KEY }}
+          AWS_KNOWN_HOSTS: ${{ secrets.AWS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          MAIN_SHA=$(gh api \
+            "repos/$GITHUB_REPOSITORY/commits/main" \
+            --jq '.sha')
+
+          test "$MAIN_SHA" = "$SHA"
+
+          IMAGE=$(jq -er '.deployment_image' \
+            release/release-metadata.json)
+
+          IMAGE_ID=$(jq -er '.image_id' \
+            release/release-metadata.json)
+
+          COMPOSE_CHECKSUM=$(sha256sum compose.production.yml \
+            | awk '{print $1}')
+
+          umask 077
+
+          SSH_DIR=$(mktemp -d)
+          trap 'rm -rf "$SSH_DIR"' EXIT
+
+          printf '%s\n' "$AWS_SSH_KEY" \
+            > "$SSH_DIR/deploy_key"
+
+          printf '%s\n' "$AWS_KNOWN_HOSTS" \
+            > "$SSH_DIR/known_hosts"
+
+          chmod 600 "$SSH_DIR/deploy_key"
+          chmod 600 "$SSH_DIR/known_hosts"
+
+          ssh \
+            -i "$SSH_DIR/deploy_key" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o BatchMode=yes \
+            -o ConnectTimeout=20 \
+            "$AWS_USERNAME@$AWS_HOST" \
+            bash -s -- "$IMAGE" "$IMAGE_ID" "$COMPOSE_CHECKSUM" \
+            < scripts/deploy.sh
+
+      - name: Deployment summary
+        run: |
+          {
+            echo "## AWS Deployment Successful"
+            echo "- Image integrity: Verified"
+            echo "- Database initialization: Passed"
+            echo "- Application startup: Passed"
+            echo "- HTTP health verification: Passed"
+            echo "- Commit: $SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
