@@ -8,33 +8,275 @@ on:
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: bookstack-production-delivery
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  delivery:
+
+  verification:
+    name: Verify CI
 
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
 
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      ci_run: ${{ steps.verify.outputs.ci_run }}
+      ready: ${{ steps.verify.outputs.ready }}
 
     steps:
-
-      - name: Checkout tested code
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-
-      - name: Package application
+      - name: Verify main commit
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
         run: |
-          git archive --format=zip \
-            --output=bookstack-delivery.zip HEAD
+          set -euo pipefail
 
-      - name: Upload delivery package
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+
+          MAIN_SHA=$(gh api \
+            "repos/$GITHUB_REPOSITORY/commits/main" \
+            --jq '.sha')
+
+          if [ "$MAIN_SHA" != "$SHA" ]; then
+            echo "Skipping outdated commit"
+            exit 0
+          fi
+
+          RUN=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN")
+
+          jq -e \
+            --arg sha "$SHA" \
+            --arg repo "$GITHUB_REPOSITORY" \
+            '.head_sha == $sha and
+             .head_repository.full_name == $repo and
+             .head_branch == "main" and
+             .event == "push" and
+             .status == "completed" and
+             .conclusion == "success"' <<< "$RUN" > /dev/null
+
+          {
+            echo "sha=$SHA"
+            echo "ci_run=$CI_RUN"
+            echo "ready=true"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "CI run verified: $CI_RUN"
+          echo "Commit verified: $SHA"
+
+
+  publish:
+    name: Publish Validated Production Image
+
+    needs: verification
+
+    if: needs.verification.outputs.ready == 'true'
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+
+    env:
+      SHA: ${{ needs.verification.outputs.sha }}
+      CI_RUN: ${{ needs.verification.outputs.ci_run }}
+      SOURCE_IMAGE: bookstack-prod:local
+
+    steps:
+      - name: Configure registry image
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" \
+            >> "$GITHUB_ENV"
+
+      - name: Verify Docker environment
+        run: |
+          docker version
+          docker buildx version
+          test "$(uname -m)" = "x86_64"
+
+      - name: Download validated image
+        uses: actions/download-artifact@v4
+        with:
+          name: bookstack-production-amd64-${{ env.SHA }}
+          path: delivery/
+          github-token: ${{ github.token }}
+          run-id: ${{ env.CI_RUN }}
+
+      - name: Verify artifact files
+        run: |
+          cd delivery
+
+          test -s bookstack-production.tar.gz
+          test -s source-commit.txt
+          test -s platform.txt
+          test -s image-id.txt
+          test -s SHA256SUMS
+
+      - name: Verify archive integrity
+        run: |
+          cd delivery
+
+          CHECKSUM=$(awk '{print $1}' SHA256SUMS)
+
+          [[ "$CHECKSUM" =~ ^[a-f0-9]{64}$ ]]
+
+          printf '%s  bookstack-production.tar.gz\n' "$CHECKSUM" \
+            | sha256sum --check --strict
+
+          gzip -t bookstack-production.tar.gz
+
+      - name: Verify commit and platform
+        run: |
+          test "$(cat delivery/source-commit.txt)" = "$SHA"
+
+          test "$(cat delivery/platform.txt)" = "linux/amd64"
+
+          EXPECTED_ID=$(cat delivery/image-id.txt)
+
+          [[ "$EXPECTED_ID" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          echo "EXPECTED_ID=$EXPECTED_ID" >> "$GITHUB_ENV"
+
+      - name: Load validated Docker image
+        run: |
+          docker load \
+            -i delivery/bookstack-production.tar.gz
+
+      - name: Verify Docker image identity
+        run: |
+          IMAGE_ID=$(docker image inspect "$SOURCE_IMAGE" \
+            --format '{{.Id}}')
+
+          PLATFORM=$(docker image inspect "$SOURCE_IMAGE" \
+            --format '{{.Os}}/{{.Architecture}}')
+
+          test "$IMAGE_ID" = "$EXPECTED_ID"
+          test "$PLATFORM" = "linux/amd64"
+
+          docker image ls "$SOURCE_IMAGE"
+
+      - name: Authenticate with GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish production image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          MAIN_SHA=$(gh api \
+            "repos/$GITHUB_REPOSITORY/commits/main" \
+            --jq '.sha')
+
+          test "$MAIN_SHA" = "$SHA"
+
+          docker tag "$SOURCE_IMAGE" "$IMAGE:$SHA"
+
+          docker push "$IMAGE:$SHA"
+
+      - name: Verify registry manifest
+        run: |
+          mkdir -p release
+
+          DIGEST=$(docker buildx imagetools inspect \
+            "$IMAGE:$SHA" \
+            --format '{{json .Manifest}}' \
+            | jq -er '.digest')
+
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          docker buildx imagetools inspect \
+            --raw "$IMAGE@$DIGEST" \
+            > release/manifest.json
+
+          jq -e \
+            --arg id "$EXPECTED_ID" \
+            '.config.digest == $id' \
+            release/manifest.json
+
+          echo "RELEASE_DIGEST=$DIGEST" >> "$GITHUB_ENV"
+
+      - name: Verify registry pull
+        run: |
+          docker pull \
+            --platform linux/amd64 \
+            "$IMAGE@$RELEASE_DIGEST"
+
+          ACTUAL_ID=$(docker image inspect \
+            "$IMAGE@$RELEASE_DIGEST" \
+            --format '{{.Id}}')
+
+          PLATFORM=$(docker image inspect \
+            "$IMAGE@$RELEASE_DIGEST" \
+            --format '{{.Os}}/{{.Architecture}}')
+
+          test "$ACTUAL_ID" = "$EXPECTED_ID"
+
+          test "$PLATFORM" = "linux/amd64"
+
+      - name: Generate release metadata
+        run: |
+          jq -n \
+            --arg image "$IMAGE" \
+            --arg commit "$SHA" \
+            --arg digest "$RELEASE_DIGEST" \
+            --arg id "$EXPECTED_ID" \
+            --arg ci_run "$CI_RUN" \
+            '{
+              image: $image,
+              commit: $commit,
+              digest: $digest,
+              image_id: $id,
+              platform: "linux/amd64",
+              ci_run: $ci_run,
+              deployment_image: ($image + "@" + $digest)
+            }' > release/release-metadata.json
+
+          cat release/release-metadata.json
+
+      - name: Upload release evidence
         uses: actions/upload-artifact@v4
         with:
-          name: bookstack-delivery
-          path: bookstack-delivery.zip
-          retention-days: 14
+          name: bookstack-release-${{ env.SHA }}
+          path: release/
+          retention-days: 30
           if-no-files-found: error
+
+      - name: Delivery summary
+        run: |
+          {
+            echo "## BookStack Delivery"
+            echo "- CI: Verified"
+            echo "- Artifact integrity: Passed"
+            echo "- Image identity: Verified"
+            echo "- Platform: linux/amd64"
+            echo "- GHCR publishing: Passed"
+            echo "- Registry pull: Passed"
+            echo "- Commit: $SHA"
+            echo "- Image: $IMAGE@$RELEASE_DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logout from GHCR
+        if: always()
+        run: docker logout ghcr.io
