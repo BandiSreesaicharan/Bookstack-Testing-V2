@@ -57,14 +57,52 @@ echo "Pulling validated production images"
 
 dc pull db app
 
+echo "Verifying downloaded production image"
+
 ACTUAL_ID=$(docker image inspect "$IMAGE" \
   --format '{{.Id}}')
 
 PLATFORM=$(docker image inspect "$IMAGE" \
   --format '{{.Os}}/{{.Architecture}}')
 
-test "$ACTUAL_ID" = "$EXPECTED_ID"
-test "$PLATFORM" = "linux/amd64"
+MANIFEST_DIGEST="${IMAGE##*@}"
+
+if ! CONFIG_DIGEST=$(docker buildx imagetools inspect --raw "$IMAGE" \
+  | jq -er '.config.digest'); then
+    echo "ERROR: Unable to retrieve registry configuration digest"
+    exit 1
+fi
+
+echo "Expected configuration digest: $EXPECTED_ID"
+echo "Registry configuration digest: $CONFIG_DIGEST"
+echo "Registry manifest digest: $MANIFEST_DIGEST"
+echo "Local Docker image ID: $ACTUAL_ID"
+echo "Image platform: $PLATFORM"
+
+if [ "$CONFIG_DIGEST" != "$EXPECTED_ID" ]; then
+    echo "ERROR: Published image configuration does not match CI"
+    exit 1
+fi
+
+if ! docker image inspect "$IMAGE" \
+  | jq -e --arg image "$IMAGE" \
+    '.[0].RepoDigests | index($image) != null' > /dev/null; then
+    echo "ERROR: Local image repository digest mismatch"
+    exit 1
+fi
+
+if [ "$ACTUAL_ID" != "$EXPECTED_ID" ] &&
+   [ "$ACTUAL_ID" != "$MANIFEST_DIGEST" ]; then
+    echo "ERROR: Local image identity mismatch"
+    exit 1
+fi
+
+if [ "$PLATFORM" != "linux/amd64" ]; then
+    echo "ERROR: Unsupported image platform: $PLATFORM"
+    exit 1
+fi
+
+echo "Production image verification passed"
 
 AVAILABLE_DISK=$(df -Pk / | awk 'NR==2 {print $4}')
 
