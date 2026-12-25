@@ -280,3 +280,148 @@ jobs:
       - name: Logout from GHCR
         if: always()
         run: docker logout ghcr.io
+
+  aws-connectivity:
+    name: AWS Connectivity and Infrastructure Tests
+
+    needs: publish
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    env:
+      AWS_HOST: ${{ secrets.AWS_HOST }}
+      AWS_USERNAME: ${{ secrets.AWS_USERNAME }}
+      AWS_SSH_KEY: ${{ secrets.AWS_SSH_KEY }}
+      AWS_KNOWN_HOSTS: ${{ secrets.AWS_KNOWN_HOSTS }}
+
+    steps:
+      - name: Validate required credentials
+        run: |
+          test -n "$AWS_HOST"
+          test -n "$AWS_USERNAME"
+          test -n "$AWS_SSH_KEY"
+          test -n "$AWS_KNOWN_HOSTS"
+
+      - name: Verify AWS infrastructure
+        run: |
+          set -euo pipefail
+
+          SSH_DIR=$(mktemp -d)
+          trap 'rm -rf "$SSH_DIR"' EXIT
+
+          printf '%s\n' "$AWS_SSH_KEY" \
+            > "$SSH_DIR/deploy_key"
+
+          printf '%s\n' "$AWS_KNOWN_HOSTS" \
+            > "$SSH_DIR/known_hosts"
+
+          chmod 600 "$SSH_DIR/deploy_key"
+          chmod 600 "$SSH_DIR/known_hosts"
+
+          ssh \
+            -i "$SSH_DIR/deploy_key" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o BatchMode=yes \
+            -o ConnectTimeout=20 \
+            "$AWS_USERNAME@$AWS_HOST" bash -s <<'EOF'
+
+          set -euo pipefail
+
+          echo "Host: $(hostname)"
+          echo "User: $(whoami)"
+          echo "Architecture: $(uname -m)"
+
+          test "$(whoami)" = "deploy"
+          test "$(uname -m)" = "x86_64"
+
+          . /etc/os-release
+          test "$ID" = "ubuntu"
+
+          docker version
+          docker compose version
+          docker info > /dev/null
+          docker ps
+
+          cd /opt/bookstack
+
+          test -w .
+          test -f compose.production.yml
+          test -r .env.production
+          test "$(stat -c '%a' .env.production)" = "600"
+
+          docker compose \
+            --env-file .env.production \
+            -f compose.production.yml \
+            config --quiet
+
+          echo "CPU cores:"
+          nproc
+
+          echo "Memory:"
+          free -h
+
+          echo "Storage:"
+          df -h /
+
+          echo "Docker storage:"
+          docker system df
+
+          echo "Swap:"
+          swapon --show
+
+          echo "Listening ports:"
+          ss -ltn
+
+          AVAILABLE_DISK=$(df -Pk / | awk 'NR==2 {print $4}')
+
+          if [ "$AVAILABLE_DISK" -lt 5242880 ]; then
+            echo "Warning: Less than 5 GiB free storage"
+          fi
+
+          AVAILABLE_RAM=$(awk \
+            '/MemAvailable:/ {print $2}' /proc/meminfo)
+
+          if [ "$AVAILABLE_RAM" -lt 1048576 ]; then
+            echo "Warning: Less than 1 GiB available RAM"
+          fi
+
+          HTTP_CODE=$(curl -sS \
+            --max-time 20 \
+            -o /dev/null \
+            -w '%{http_code}' \
+            https://ghcr.io/v2/)
+
+          case "$HTTP_CODE" in
+            200|401)
+              echo "GHCR connectivity verified"
+              ;;
+            *)
+              echo "GHCR connectivity failed"
+              exit 1
+              ;;
+          esac
+
+          caddy version
+          systemctl is-active --quiet caddy
+
+          echo "AWS infrastructure verification passed"
+
+          EOF
+
+      - name: AWS verification summary
+        run: |
+          {
+            echo "## AWS Infrastructure Verification"
+            echo "- SSH authentication: Passed"
+            echo "- Deployment user: Verified"
+            echo "- AMD64 architecture: Verified"
+            echo "- Docker and Compose: Passed"
+            echo "- Production configuration: Valid"
+            echo "- Environment permissions: Verified"
+            echo "- GHCR connectivity: Passed"
+            echo "- Caddy service: Active"
+            echo "- Resource warnings: See logs"
+          } >> "$GITHUB_STEP_SUMMARY"
