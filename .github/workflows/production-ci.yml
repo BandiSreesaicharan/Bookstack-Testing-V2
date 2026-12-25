@@ -1,0 +1,151 @@
+name: BookStack Production CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/**'
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  production-validation:
+    name: Production Image Validation
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    env:
+      PRODUCTION_IMAGE: bookstack-prod:local
+      TRIVY_IMAGE: aquasec/trivy:0.69.3
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+
+      - name: Verify Docker environment
+        run: |
+          docker version
+          docker compose version
+          docker buildx version
+
+
+      - name: Prepare reports directory
+        run: |
+          mkdir -p reports
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+
+
+      - name: Validate production files
+        run: |
+          test -f Dockerfile.production
+          test -f Dockerfile.production.dockerignore
+          test -f compose.production.yml
+          test -f .env.production.example
+          test -f scripts/production-smoke-test.sh
+
+          bash -n scripts/production-smoke-test.sh
+          shellcheck scripts/production-smoke-test.sh
+
+          git check-ignore -q .env.production
+
+          if git ls-files --error-unmatch \
+            .env.production > /dev/null 2>&1; then
+            echo "Production credentials are tracked!"
+            exit 1
+          fi
+
+
+      - name: Build production image
+        shell: bash
+        run: |
+          docker build \
+            --progress=plain \
+            -f Dockerfile.production \
+            -t "$PRODUCTION_IMAGE" \
+            . 2>&1 | tee reports/production-build.log
+
+
+      - name: Record production image information
+        run: |
+          docker images "$PRODUCTION_IMAGE"
+
+          docker history "$PRODUCTION_IMAGE" \
+            > reports/production-image-history.txt
+
+
+      - name: Execute production smoke tests
+        shell: bash
+        env:
+          SMOKE_IMAGE: bookstack-prod:local
+          SMOKE_PORT: 18081
+        run: |
+          bash scripts/production-smoke-test.sh \
+            2>&1 | tee reports/production-smoke-tests.log
+
+
+      - name: Export tested production image
+        run: |
+          docker save \
+            -o "$RUNNER_TEMP/bookstack-production.tar" \
+            "$PRODUCTION_IMAGE"
+
+
+      - name: Full production image vulnerability audit
+        run: |
+          docker run --rm \
+            -v "$RUNNER_TEMP/bookstack-production.tar:/scan/image.tar:ro" \
+            -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+            -v "$PWD/reports:/reports" \
+            "$TRIVY_IMAGE" \
+            image \
+            --input /scan/image.tar \
+            --scanners vuln \
+            --format json \
+            --output /reports/production-vulnerabilities.json \
+            --exit-code 0
+
+
+      - name: Enforce production vulnerability security gate
+        run: |
+          docker run --rm \
+            -v "$RUNNER_TEMP/bookstack-production.tar:/scan/image.tar:ro" \
+            -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+            -v "$PWD/reports:/reports" \
+            "$TRIVY_IMAGE" \
+            image \
+            --input /scan/image.tar \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --format json \
+            --output /reports/production-security-gate.json \
+            --exit-code 1
+
+
+      - name: Upload production validation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-validation-reports
+          path: reports/
+          retention-days: 14
+          if-no-files-found: warn
+
+
+      - name: Cleanup exported image
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/bookstack-production.tar"

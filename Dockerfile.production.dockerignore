@@ -1,0 +1,54 @@
+**
+
+# Application source
+!app/
+!app/**
+!bootstrap/
+!bootstrap/**
+!database/
+!database/**
+!lang/
+!lang/**
+!public/
+!public/**
+!resources/
+!resources/**
+!routes/
+!routes/**
+
+# Frontend build tooling
+!dev/
+!dev/build/
+!dev/build/**
+
+# Application metadata and dependency manifests
+!artisan
+!composer.json
+!composer.lock
+!package.json
+!package-lock.json
+!tsconfig*.json
+!version
+!LICENSE*
+!readme.md
+
+# Never use locally generated assets or runtime data
+public/dist/
+public/uploads/
+bootstrap/cache/
+storage/
+node_modules/
+vendor/
+reports/
+coverage/
+tests/
+.git/
+
+# Credentials and private configuration
+**/.env
+**/.env.*
+**/auth.json
+**/.npmrc
+**/*.key
+**/*.pem
+**/*.log
