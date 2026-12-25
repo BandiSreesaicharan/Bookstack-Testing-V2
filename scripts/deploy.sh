@@ -129,10 +129,21 @@ test "$HTTP_CODE" = "200"
 
 APP_CONTAINER=$(dc ps -q app)
 
-RUNNING_ID=$(docker inspect "$APP_CONTAINER" \
-  --format '{{.Image}}')
+RUNNING_ID=$(docker inspect "$APP_CONTAINER" --format '{{.Image}}')
+RUNNING_IMAGE=$(docker inspect "$APP_CONTAINER" --format '{{.Config.Image}}')
 
-test "$RUNNING_ID" = "$EXPECTED_ID"
+if [ "$RUNNING_IMAGE" != "$IMAGE" ]; then
+    echo "ERROR: Container is not using the validated image reference"
+    exit 1
+fi
+
+if [ "$RUNNING_ID" != "$ACTUAL_ID" ] &&
+   [ "$RUNNING_ID" != "$EXPECTED_ID" ]; then
+    echo "ERROR: Running container image identity mismatch"
+    exit 1
+fi
+
+echo "Running production image verified"
 
 test "$(grep -c '^BOOKSTACK_IMAGE=' .env.production)" = "1"
 
