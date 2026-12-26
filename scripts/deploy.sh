@@ -135,9 +135,12 @@ dc up -d \
 echo "Executing database migrations"
 
 dc run --rm \
+  -T \
+  --interactive=false \
   --no-deps \
+  --pull never \
   --user www-data \
-  app php artisan migrate --force
+  app php artisan migrate --force < /dev/null
 
 echo "Starting BookStack"
 
@@ -201,3 +204,5 @@ dc ps
 docker stats --no-stream
 
 df -h /
+
+printf 'BOOKSTACK_DEPLOYMENT_COMPLETE:%s\n' "$IMAGE"

@@ -526,7 +526,14 @@ jobs:
             -o ConnectTimeout=20 \
             "$AWS_USERNAME@$AWS_HOST" \
             bash -s -- "$IMAGE" "$IMAGE_ID" "$COMPOSE_CHECKSUM" \
-            < scripts/deploy.sh
+            < scripts/deploy.sh \
+            | tee "$SSH_DIR/deployment.log"
+
+          if ! grep -Fxq "BOOKSTACK_DEPLOYMENT_COMPLETE:$IMAGE" \
+            "$SSH_DIR/deployment.log"; then
+            echo "ERROR: Deployment did not reach its completion checkpoint"
+            exit 1
+          fi
 
       - name: Deployment summary
         run: |
